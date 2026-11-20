@@ -38,14 +38,16 @@ impl SignalingServer {
     pub async fn new(
         ice_agent: Arc<Mutex<IceAgent>>,
         internal_event_queue: Arc<Mutex<EventQueue>>,
-    ) -> Self {
+        addr: &str,
+        allowed_origin: &str,
+    ) -> Result<Self> {
         let shared_state = Arc::new(AppState {
             ice_agent,
             internal_event_queue,
         });
 
         let cors = CorsLayer::new()
-            .allow_origin(HeaderValue::from_static("http://localhost:5173"))
+            .allow_origin(HeaderValue::from_str(allowed_origin)?)
             .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
             .allow_headers(Any);
 
@@ -55,15 +57,10 @@ impl SignalingServer {
             .layer(cors)
             .with_state(shared_state);
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:3001")
-            .await
-            .unwrap();
-        info!(
-            "signaling server listening on {}",
-            listener.local_addr().unwrap()
-        );
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        info!("signaling server listening on {}", listener.local_addr()?);
 
-        Self { app, listener }
+        Ok(Self { app, listener })
     }
 
     pub async fn run(self) -> Result<()> {

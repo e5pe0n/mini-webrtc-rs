@@ -220,11 +220,15 @@ impl SctpManager {
                             }
                         }
                         PayloadProtocol::WebrtcBinary => {
-                            inbound_dc_tx.send(DataChannelEvent::Open)?;
+                            inbound_dc_tx.send(DataChannelEvent::Message(
+                                DataChannelMessage::Binary(chunk.value.user_data.clone()),
+                            ))?;
                         }
                         PayloadProtocol::WebrtcBinaryEmpty => {
+                            // RFC 8831 §6.6: an empty message is sent as a single
+                            // 0x00 byte with the "empty" PPID; deliver it as empty.
                             inbound_dc_tx.send(DataChannelEvent::Message(
-                                DataChannelMessage::Binary(vec![0u8]),
+                                DataChannelMessage::Binary(vec![]),
                             ))?;
                         }
                         PayloadProtocol::WebrtcString => {

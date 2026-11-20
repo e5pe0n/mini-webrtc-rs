@@ -50,3 +50,11 @@ disable forwarding toggle (optional)
 ```sh
 MINI_WEBRTC_LIVE_RTP_FORWARD=0 cargo run -p mini-webrtc-rs
 ```
+
+run end-to-end tests (headless Chrome ↔ Rust peer: VP8 media over SRTP + data channel text/binary in both directions)
+
+```sh
+cargo test --test e2e
+```
+
+needs Google Chrome or Chromium (or `MINI_WEBRTC_E2E_CHROME=/path/to/chrome`); skipped when none is found. The test picks free ports and disables STUN, so it does not collide with `cargo run` or the browser-app dev server and needs no network. On failure it prints what the Rust side received plus the browser's log (`tests/e2e/peer.html`).

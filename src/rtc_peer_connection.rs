@@ -30,8 +30,37 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-const UDP_SERVER_PORT: u64 = 4433;
-const STUN_SERVER_ADDRESS: &'static str = "stun.l.google.com:19302";
+const DEFAULT_UDP_SERVER_PORT: u16 = 4433;
+const DEFAULT_SIGNALING_ADDR: &str = "127.0.0.1:3001";
+const DEFAULT_SIGNALING_ALLOWED_ORIGIN: &str = "http://localhost:5173";
+const DEFAULT_STUN_SERVER_ADDRESS: &str = "stun.l.google.com:19302";
+
+/// Network settings of an [`RtcPeerConnection`]. The defaults match the
+/// browser-app setup (UDP 4433, signaling on 127.0.0.1:3001, CORS origin
+/// http://localhost:5173, Google STUN).
+#[derive(Debug, Clone)]
+pub struct RtcConfig {
+    /// UDP port for STUN / DTLS / SRTP; advertised in every ICE candidate.
+    pub udp_port: u16,
+    /// Bind address of the signaling HTTP server.
+    pub signaling_addr: String,
+    /// Origin allowed by the signaling server's CORS policy.
+    pub signaling_allowed_origin: String,
+    /// STUN server used to gather a server-reflexive candidate.
+    /// `None` gathers the host candidate only.
+    pub stun_server: Option<String>,
+}
+
+impl Default for RtcConfig {
+    fn default() -> Self {
+        Self {
+            udp_port: DEFAULT_UDP_SERVER_PORT,
+            signaling_addr: DEFAULT_SIGNALING_ADDR.to_string(),
+            signaling_allowed_origin: DEFAULT_SIGNALING_ALLOWED_ORIGIN.to_string(),
+            stun_server: Some(DEFAULT_STUN_SERVER_ADDRESS.to_string()),
+        }
+    }
+}
 
 pub struct PeerConnection {
     pub sctp: Option<RtcSctpTransport>,
@@ -47,7 +76,12 @@ pub struct RtcPeerConnection {
 
 impl RtcPeerConnection {
     pub async fn new() -> Result<Self> {
-        tracing_subscriber::fmt::init();
+        Self::with_config(RtcConfig::default()).await
+    }
+
+    pub async fn with_config(config: RtcConfig) -> Result<Self> {
+        // try_init: the binary or a test harness may already have installed one.
+        let _ = tracing_subscriber::fmt::try_init();
 
         // Generate self-signed certificate
         let certified_key = generate_simple_self_signed(vec!["localhost".to_string()])?;
@@ -56,30 +90,33 @@ impl RtcPeerConnection {
         let local_ip = local_ip().unwrap();
         info!("local_ip={local_ip:?}");
 
-        let mut stun_addrs = STUN_SERVER_ADDRESS
-            .to_socket_addrs()
-            .context("resolve STUN server address")?;
-        let stun_addr = stun_addrs
-            .find(|addr| addr.is_ipv4())
-            .or_else(|| stun_addrs.next())
-            .ok_or(anyhow!("resolved STUN server address list is empty"))?;
-        let stun_client = StunClient::new(stun_addr);
-
+        let udp_port = u64::from(config.udp_port);
         let mut ice_candidates = vec![IceCandidate {
             ip: local_ip,
-            port: UDP_SERVER_PORT,
+            port: udp_port,
         }];
 
-        match stun_client.binding_request().await {
-            Ok(mapped_address) => {
-                info!("mapped_address={mapped_address:?}");
-                ice_candidates.push(IceCandidate {
-                    ip: mapped_address.ip(),
-                    port: UDP_SERVER_PORT,
-                });
-            }
-            Err(err) => {
-                warn!("stun mapping failed; continue with host candidate only: {err}");
+        if let Some(stun_server) = &config.stun_server {
+            let mut stun_addrs = stun_server
+                .to_socket_addrs()
+                .context("resolve STUN server address")?;
+            let stun_addr = stun_addrs
+                .find(|addr| addr.is_ipv4())
+                .or_else(|| stun_addrs.next())
+                .ok_or(anyhow!("resolved STUN server address list is empty"))?;
+            let stun_client = StunClient::new(stun_addr);
+
+            match stun_client.binding_request().await {
+                Ok(mapped_address) => {
+                    info!("mapped_address={mapped_address:?}");
+                    ice_candidates.push(IceCandidate {
+                        ip: mapped_address.ip(),
+                        port: udp_port,
+                    });
+                }
+                Err(err) => {
+                    warn!("stun mapping failed; continue with host candidate only: {err}");
+                }
             }
         }
 
@@ -102,7 +139,7 @@ impl RtcPeerConnection {
         let sctp_manager_clone = sctp_manager.clone();
 
         let mut udp_server = UdpServer::new(
-            &format!("0.0.0.0:{UDP_SERVER_PORT}"),
+            &format!("0.0.0.0:{}", config.udp_port),
             ice_agent.clone(),
             internal_event_queue.clone(),
         )
@@ -204,7 +241,14 @@ impl RtcPeerConnection {
             }
         });
 
-        let signaling_server = SignalingServer::new(ice_agent, internal_event_queue).await;
+        let signaling_server = SignalingServer::new(
+            ice_agent,
+            internal_event_queue,
+            &config.signaling_addr,
+            &config.signaling_allowed_origin,
+        )
+        .await
+        .context("init signaling server")?;
         let signaling_server_handle = tokio::spawn(async move { signaling_server.run().await });
 
         Ok(Self {
