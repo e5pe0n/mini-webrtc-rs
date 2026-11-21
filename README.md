@@ -5,6 +5,103 @@ and plays the **server** role on every transport it terminates: it answers STUN
 connectivity checks, acts as the DTLS server, the SCTP server, and the SRTP
 receiver. A browser is the remote peer (answerer / DTLS client / SCTP client).
 
+## Architecture
+
+### Repository layout
+
+| Path | What it is |
+| --- | --- |
+| [`src/`](src) | The `mini_webrtc_rs` library plus a demo binary ([`main.rs`](src/main.rs)). |
+| [`mini-webrtc-derive/`](mini-webrtc-derive) | Proc-macro crate providing `#[derive(TryFromPrimitive)]`, used to map wire integers to protocol enums. |
+| [`browser-app/`](browser-app) | Vite + React app that acts as the remote browser peer (answerer). |
+| [`tests/`](tests) | Browser end-to-end tests: headless Chrome drives [`tests/e2e/peer.html`](tests/e2e/peer.html) against `RtcPeerConnection`. |
+| [`lab/`](lab) | Experiments and fixtures: Python scripts and pcap captures for verifying SRTP, a reference WebRTC app. |
+
+### Layers
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ Public API   RtcPeerConnection · RtcEvent · MediaStreamTrack ·       │
+│              DataChannel / DataChannelEvent                          │
+├──────────────────────────────────────────────────────────────────────┤
+│ Orchestration  event loop (rtc_peer_connection.rs)                   │
+│                ⇅ InternalEvent queue (internal_event.rs)             │
+├────────────┬───────────────┬──────────────┬──────────────┬───────────┤
+│ Signaling  │ ICE / STUN    │ DTLS 1.2     │ SRTP         │ SCTP+DCEP │
+│ signaling_ │ ice.rs        │ dtls/        │ srtp/        │ sctp/     │
+│ server.rs  │ stun.rs       │  manager.rs  │  manager.rs  │ data_     │
+│ sdp.rs     │               │  handshake/  │  crypto.rs   │ channel/  │
+│ (axum)     │               │  extensions/ │              │ rtc_sctp  │
+├────────────┴───────────────┴──────────────┴──────────────┴───────────┤
+│ Transport   udp_server.rs — one UDP socket, demux by first byte      │
+├──────────────────────────────────────────────────────────────────────┤
+│ Common      common/buffer.rs (BufReader/BufWriter) · common/error.rs │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### Modules
+
+- **`rtc_peer_connection`** — the entry point. `RtcPeerConnection::with_config`
+  ([`RtcConfig`](src/rtc_peer_connection.rs) sets ports, CORS origin and STUN
+  server) builds every component, spawns the event loop and the signaling
+  server, and exposes `recv()` for `RtcEvent`s, `create_data_channel()` and
+  `close()`.
+- **`internal_event`** — the `InternalEvent` enum (`SdpAnswer`,
+  `Inbound/OutboundDtlsPacket`, `Inbound/OutboundSctpPacket`,
+  `InboundRtpPacket`, `DtlsConnected`) and the shared `EventQueue`.
+- **`udp_server`** — owns the single UDP socket. Answers STUN Binding requests
+  itself (using `IceAgent` credentials) and pushes DTLS / RTP datagrams onto the
+  event queue.
+- **`signaling_server`** + **`sdp`** — HTTP server (axum) serving the SDP offer
+  and accepting the SDP answer; `sdp` defines the session description as
+  serde structs (`SdpMessage` / `SdpMedia`), exchanged as JSON rather than raw
+  SDP text.
+- **`ice`** + **`stun`** — `IceAgent` holds local/remote ufrag, pwd,
+  fingerprint and candidates and generates the offer; `stun` is the STUN
+  message codec and a `StunClient` for server-reflexive gathering.
+- **`dtls`** — DTLS 1.2 server. `manager.rs` is the handshake state machine and
+  record encryption; `handshake/` has one file per handshake message;
+  `extensions/` covers `use_srtp`, extended master secret, supported groups and
+  renegotiation info; `crypto.rs` does the PRF, key derivation and AES-128-GCM.
+  `dtls/main.rs` is a standalone DTLS server for OpenSSL interop testing.
+- **`srtp`** — RTP/RTCP header and packet codecs, AES-128-GCM SRTP decryption
+  with rollover-counter tracking, and `SrtpManager`, which feeds decrypted
+  packets to a `MediaStreamTrack`.
+- **`sctp`** + **`rtc_sctp`** — SCTP packet/chunk codecs (`INIT`, `INIT_ACK`,
+  `COOKIE_ECHO`, `COOKIE_ACK`, `DATA`, `SACK`) and `SctpManager`, the
+  association state machine; `RtcSctpTransport` tracks its state.
+- **`data_channel`** — DCEP messages (`dcep.rs`) and the user-facing
+  `DataChannel` (`send_text`, `send_binary`, `recv`).
+- **`media_stream_track`** / **`rtc_event`** — user-facing media track (a
+  receiver of decrypted `RtpPacket`s) and the events emitted to the app.
+
+### Concurrency model
+
+Everything runs on Tokio, in a few tasks:
+
+1. **Event loop** (spawned in `RtcPeerConnection::with_config`) — owns
+   `UdpServer`, `DtlsManager` and `SrtpManager`, and pops `InternalEvent`s off
+   the shared `Arc<Mutex<VecDeque<InternalEvent>>>`, dispatching each to the
+   right manager. When the queue is empty it awaits the next UDP datagram.
+2. **Signaling server** — pushes `SdpAnswer` onto the same queue.
+3. **Application** — receives `RtcEvent`s over an mpsc channel; `DataChannel`
+   and `MediaStreamTrack` each wrap their own mpsc receiver.
+
+Managers never call each other directly: they communicate by pushing events
+onto the queue (e.g. `SctpManager` emits `OutboundSctpPacket`, which the loop
+hands to `DtlsManager::send_application_data`, which emits
+`OutboundDtlsPacket`, which the loop sends through `UdpServer`). The exception
+is `SctpManager`, which is shared behind `Arc<Mutex<_>>` so that
+`DataChannel` can send directly from the application task.
+
+### Wire codecs
+
+Every protocol message implements decode/encode on top of `BufReader` /
+`BufWriter` in [`common/buffer.rs`](src/common/buffer.rs), so parsing and
+serialization share one style across STUN, DTLS, SCTP and SRTP. Integer-valued
+protocol fields are mapped to enums with `#[derive(TryFromPrimitive)]` from
+`mini-webrtc-derive`.
+
 ## How a connection is established
 
 The whole flow is driven from [`RtcPeerConnection::new`](src/rtc_peer_connection.rs),
