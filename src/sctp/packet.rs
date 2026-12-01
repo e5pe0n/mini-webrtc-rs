@@ -7,7 +7,7 @@ use crate::{
         buffer::{BufReader, BufWriter},
         error::MiniWebrtcRsError::{self, BufferOutOfIndexError},
     },
-    sctp::chunk::Chunk,
+    sctp::chunk::{CHUNK_HEADER_LENGTH_IN_BYTES, Chunk},
 };
 
 // https://datatracker.ietf.org/doc/html/rfc9260#name-sctp-packet-format
@@ -39,13 +39,11 @@ pub struct SctpPacket {
     pub chunks: Vec<Chunk>,
 }
 
-const HEADER_LENGTH_IN_BYTES: usize = 4 * 3;
-
 impl SctpPacket {
     pub fn decode(reader: &mut BufReader) -> Result<Self> {
         let header = CommonHeader::decode(reader)?;
         let mut chunks = vec![];
-        while reader.rest_len() >= HEADER_LENGTH_IN_BYTES {
+        while reader.rest_len() >= CHUNK_HEADER_LENGTH_IN_BYTES {
             match Chunk::decode(reader) {
                 Ok(chunk) => chunks.push(chunk),
                 Err(err) => match err {

@@ -1,12 +1,29 @@
+//! DTLS 1.2 server as a sans-IO layer. See [`crate::common::protocol::Protocol`].
+//!
+//! - Reads: DTLS datagrams ([`TransportMessage`]).
+//! - Read outputs: decrypted application data (SCTP packets).
+//! - Writes: application data to encrypt.
+//! - Write outputs: DTLS datagrams.
+//! - Events: [`DtlsEvent`].
+//!
+//! Retransmission (RFC 6347 §4.2.4): every flight we send is remembered.
+//! Flight 4 (ServerHello..ServerHelloDone) is retransmitted when its timer
+//! expires (1 s, doubling up to 60 s) until the client's next flight starts
+//! arriving. The final flight 6 (ChangeCipherSpec + Finished) and the
+//! stateless HelloVerifyRequest have no timer; they are re-sent when the client
+//! retransmits the flight they answer. Retransmitted records get fresh record
+//! sequence numbers. After [`MAX_FLIGHT_RETRANSMISSIONS`] expiries the
+//! handshake fails.
+
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::{collections::HashMap, net::SocketAddr};
 
 use crate::common::TransportMessage;
 use crate::common::buffer::{BufReader, BufWriter};
+use crate::common::protocol::Protocol;
 use crate::dtls::ApplicationDataMessage;
 use crate::dtls::DtlsMessage::ApplicationData;
-use crate::internal_event::InternalEvent::{self, OutboundDtlsPacket};
 use crate::srtp::crypto::{SrtpEncryptionKeys, generate_keying_material};
 use anyhow::{Context, Result, anyhow};
 use p256::ecdsa::signature::hazmat::PrehashVerifier;
@@ -14,7 +31,6 @@ use p256::ecdsa::{Signature, VerifyingKey};
 use p256::pkcs8::DecodePublicKey;
 use rcgen::{CertifiedKey, KeyPair};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
@@ -49,6 +65,32 @@ use crate::dtls::{
     },
     record_header::{ContentType, DtlsVersion, RecordHeader},
 };
+
+pub const FLIGHT_RETRANSMIT_INITIAL: Duration = Duration::from_secs(1);
+pub const FLIGHT_RETRANSMIT_MAX: Duration = Duration::from_secs(60);
+pub const MAX_FLIGHT_RETRANSMISSIONS: u32 = 6;
+
+pub enum DtlsEvent {
+    /// Handshake finished; carries the exported SRTP keying material.
+    Connected(SrtpEncryptionKeys),
+    /// The handshake gave up retransmitting.
+    Failed,
+}
+
+/// One record of a flight, kept so the flight can be retransmitted.
+#[derive(Clone)]
+struct FlightRecord {
+    content_type: ContentType,
+    epoch: u16,
+    /// Record payload before encryption.
+    plaintext: Vec<u8>,
+}
+
+struct RetransmitTimer {
+    deadline: Instant,
+    interval: Duration,
+    count: u32,
+}
 
 pub enum EncodedHandshakeMessage {
     PlainHandshakeMessage(PlainHandshakeMessage),
@@ -106,8 +148,9 @@ pub struct DtlsManager {
     pub fingerprint: Fingerprint,
     pub state: DtlsState,
     pub handshake_flight: HandshakeFlight,
-    pub epoch: u16, // increment per ChangeCipherSpec and reset sequence_number to 0
-    pub sequence_number: u64, // increment per sending a record
+    pub epoch: u16, // write epoch; increment per ChangeCipherSpec
+    /// Next record sequence number, per epoch (index = epoch).
+    pub sequence_numbers: Vec<u64>,
     pub message_seq: u16, // increment per handshake message
     pub next_client_message_seq: u16,
     pub fragments: HashMap<u16, PlainHandshakeMessage>,
@@ -126,22 +169,26 @@ pub struct DtlsManager {
     pub client_certificate: Option<Vec<u8>>,
     pub gcm: Option<Gcm>,
     peer_addr: Option<SocketAddr>,
-    event_queue: Arc<Mutex<VecDeque<InternalEvent>>>,
+    /// The last flight we sent, for retransmission.
+    last_flight: Vec<FlightRecord>,
+    retransmit: Option<RetransmitTimer>,
+    /// message_seq of the final message of the peer's last complete flight;
+    /// receiving it again means the peer did not get our answer.
+    last_peer_flight_seq: Option<u16>,
+    reads: VecDeque<Vec<u8>>,
+    writes: VecDeque<TransportMessage>,
+    events: VecDeque<DtlsEvent>,
 }
 
 impl DtlsManager {
-    pub fn new(
-        certified_key: CertifiedKey<KeyPair>,
-        fingerprint: Fingerprint,
-        event_queue: Arc<Mutex<VecDeque<InternalEvent>>>,
-    ) -> Self {
+    pub fn new(certified_key: CertifiedKey<KeyPair>, fingerprint: Fingerprint) -> Self {
         Self {
             certified_key,
             fingerprint,
             state: DtlsState::New,
             handshake_flight: HandshakeFlight::Flight0,
             epoch: 0,
-            sequence_number: 0,
+            sequence_numbers: vec![0],
             message_seq: 0,
             next_client_message_seq: 0,
             fragments: HashMap::new(),
@@ -160,15 +207,20 @@ impl DtlsManager {
             client_certificate: None,
             gcm: None,
             peer_addr: None,
-            event_queue,
+            last_flight: vec![],
+            retransmit: None,
+            last_peer_flight_seq: None,
+            reads: VecDeque::new(),
+            writes: VecDeque::new(),
+            events: VecDeque::new(),
         }
     }
 
-    pub async fn handle_inbound_packet(
-        &mut self,
-        data: &[u8],
-        peer_addr: SocketAddr,
-    ) -> Result<()> {
+    pub fn is_connected(&self) -> bool {
+        matches!(self.state, DtlsState::Connected)
+    }
+
+    fn handle_datagram(&mut self, data: &[u8], peer_addr: SocketAddr, now: Instant) -> Result<()> {
         self.peer_addr = Some(peer_addr);
         let mut reader = BufReader::new(data);
 
@@ -218,13 +270,7 @@ impl DtlsManager {
                     };
 
                     // assuming all coming application data are sctp packets
-                    self.event_queue
-                        .lock()
-                        .await
-                        .push_back(InternalEvent::InboundSctpPacket(TransportMessage {
-                            peer_addr,
-                            data: payload,
-                        }));
+                    self.reads.push_back(payload);
                 }
                 ContentType::Handshake => {
                     debug!("Received Handshake from {}", peer_addr);
@@ -254,6 +300,24 @@ impl DtlsManager {
                         .read_exact(&mut payload)
                         .context(format!("reading payload; {:?}", handshake_header))?;
 
+                    if handshake_header.message_seq < self.next_client_message_seq {
+                        // A retransmission of something already processed. If
+                        // it ends the peer's last flight, our answer was lost.
+                        if Some(handshake_header.message_seq) == self.last_peer_flight_seq
+                            && handshake_header.fragment_offset == 0
+                        {
+                            debug!(
+                                "peer retransmitted message_seq={}; retransmitting last flight",
+                                handshake_header.message_seq
+                            );
+                            self.retransmit_last_flight()?;
+                        }
+                        continue;
+                    }
+                    // The peer's next flight is arriving: our last flight got
+                    // through, so stop retransmitting it.
+                    self.retransmit = None;
+
                     if let Some(message) = self.fragments.get_mut(&handshake_header.message_seq) {
                         message.add(handshake_header.fragment_offset, &payload);
                     } else {
@@ -268,7 +332,7 @@ impl DtlsManager {
                         let message = message.clone();
                         self.fragments.remove(&self.next_client_message_seq);
                         self.next_client_message_seq += 1;
-                        self.handle_handshake_message(message, peer_addr).await?;
+                        self.handle_handshake_message(message, peer_addr, now)?;
                     };
                 }
             }
@@ -276,30 +340,56 @@ impl DtlsManager {
         Ok(())
     }
 
-    pub async fn send_application_data(&mut self, payload: &[u8]) -> Result<()> {
-        match self.peer_addr {
-            Some(peer_addr) => {
-                self.send_message(
-                    ApplicationData(ApplicationDataMessage {
-                        payload: payload.to_vec(),
-                    }),
-                    peer_addr,
-                )
-                .await?;
-            }
-            None => {
-                warn!("peer addr is none; discard application data");
-            }
+    fn send_application_data(&mut self, payload: Vec<u8>) -> Result<()> {
+        if !self.is_connected() {
+            anyhow::bail!("dtls not connected; discard application data");
         }
+        let peer_addr = self
+            .peer_addr
+            .ok_or(anyhow!("peer addr is none; discard application data"))?;
+        self.send_message(
+            ApplicationData(ApplicationDataMessage { payload }),
+            peer_addr,
+        )
+    }
 
+    /// Starts a new outbound flight; records sent until the next call are
+    /// remembered for retransmission.
+    fn begin_flight(&mut self) {
+        self.last_flight.clear();
+        self.retransmit = None;
+    }
+
+    fn arm_retransmit(&mut self, now: Instant) {
+        self.retransmit = Some(RetransmitTimer {
+            deadline: now + FLIGHT_RETRANSMIT_INITIAL,
+            interval: FLIGHT_RETRANSMIT_INITIAL,
+            count: 0,
+        });
+    }
+
+    fn retransmit_last_flight(&mut self) -> Result<()> {
+        let peer_addr = self
+            .peer_addr
+            .ok_or(anyhow!("peer addr is none; cannot retransmit"))?;
+        for record in self.last_flight.clone() {
+            self.transmit_record(
+                record.content_type,
+                record.epoch,
+                record.plaintext,
+                peer_addr,
+            )?;
+        }
         Ok(())
     }
 
-    async fn handle_handshake_message(
+    fn handle_handshake_message(
         &mut self,
         message: PlainHandshakeMessage,
         peer_addr: SocketAddr,
+        now: Instant,
     ) -> Result<()> {
+        let message_seq = message.handshake_header.message_seq;
         // only handshake message part; exclude record header
         self.received_handshake_messages
             .insert(message.handshake_header.handshake_type, message.raw());
@@ -314,14 +404,17 @@ impl DtlsManager {
                 match &self.handshake_flight {
                     HandshakeFlight::Flight0 => {
                         debug!("  <- Sending HelloVerifyRequest to {}", peer_addr);
-                        // TODO: set CONNECTING to dtls state
+                        self.state = DtlsState::Connecting;
 
                         // TODO: negotiate dtls version
                         let message = HelloVerifyRequest::new(DtlsVersion::V1_2);
                         let cookie = message.cookie.clone();
 
-                        self.send_message(DtlsMessage::Handshake(Box::new(message)), peer_addr)
-                            .await?;
+                        // HelloVerifyRequest is stateless (no timer); it is
+                        // re-sent if the first ClientHello is retransmitted.
+                        self.begin_flight();
+                        self.send_message(DtlsMessage::Handshake(Box::new(message)), peer_addr)?;
+                        self.last_peer_flight_seq = Some(message_seq);
 
                         self.handshake_flight = HandshakeFlight::Flight2;
                         self.cookie = Some(cookie);
@@ -395,6 +488,7 @@ impl DtlsManager {
                         let server_random = Random::new();
 
                         self.handshake_flight = HandshakeFlight::Flight4;
+                        self.begin_flight();
                         {
                             // ServerHello
                             // TODO: negotiate dtls version
@@ -421,15 +515,19 @@ impl DtlsManager {
                                 server_random.clone(),
                                 extensions,
                             );
-                            self.send_message(DtlsMessage::Handshake(Box::new(message)), peer_addr)
-                                .await?;
+                            self.send_message(
+                                DtlsMessage::Handshake(Box::new(message)),
+                                peer_addr,
+                            )?;
                         }
                         {
                             // Server Certificate
                             let message =
                                 Certificate::new(vec![self.certified_key.cert.der().to_vec()]);
-                            self.send_message(DtlsMessage::Handshake(Box::new(message)), peer_addr)
-                                .await?;
+                            self.send_message(
+                                DtlsMessage::Handshake(Box::new(message)),
+                                peer_addr,
+                            )?;
                         }
                         let ephemeral_secret = {
                             // ServerKeyExchange
@@ -440,23 +538,31 @@ impl DtlsManager {
                                 &client_random,
                                 &server_random,
                             );
-                            self.send_message(DtlsMessage::Handshake(Box::new(message)), peer_addr)
-                                .await?;
+                            self.send_message(
+                                DtlsMessage::Handshake(Box::new(message)),
+                                peer_addr,
+                            )?;
                             curve_key_pair.secret
                         };
                         {
                             // Certificate Request
                             let message = CertificateRequest::new();
-                            self.send_message(DtlsMessage::Handshake(Box::new(message)), peer_addr)
-                                .await?;
+                            self.send_message(
+                                DtlsMessage::Handshake(Box::new(message)),
+                                peer_addr,
+                            )?;
                         }
                         {
                             // ServerHelloDone
                             let message = ServerHelloDone::new();
-                            self.send_message(DtlsMessage::Handshake(Box::new(message)), peer_addr)
-                                .await?;
+                            self.send_message(
+                                DtlsMessage::Handshake(Box::new(message)),
+                                peer_addr,
+                            )?;
                         }
 
+                        self.arm_retransmit(now);
+                        self.last_peer_flight_seq = Some(message_seq);
                         self.ephemeral_secret = Some(ephemeral_secret);
                         self.client_random = Some(client_random);
                         self.server_random = Some(server_random);
@@ -585,29 +691,31 @@ impl DtlsManager {
                 );
 
                 self.handshake_flight = HandshakeFlight::Flight6;
+                // Final flight: no timer, re-sent if the client's Finished is
+                // retransmitted.
+                self.begin_flight();
+                self.last_peer_flight_seq = Some(message_seq);
                 {
                     // Send CCS in epoch 0 as required by DTLS 1.2.
                     let message = ChangeCipherSpec {};
-                    self.send_message(DtlsMessage::ChangeCipherSpec(message), peer_addr)
-                        .await?;
+                    self.send_message(DtlsMessage::ChangeCipherSpec(message), peer_addr)?;
                 }
                 // Switch write keys for the following Finished record.
                 self.epoch = self.epoch.saturating_add(1);
-                self.sequence_number = 0;
+                if self.sequence_numbers.len() <= self.epoch as usize {
+                    self.sequence_numbers.push(0);
+                }
                 {
                     // Send Finished encrypted under the negotiated cipher state.
                     let message = Finished { verify_data };
-                    self.send_message(DtlsMessage::Handshake(Box::new(message)), peer_addr)
-                        .await?;
+                    self.send_message(DtlsMessage::Handshake(Box::new(message)), peer_addr)?;
                 }
-                self.state = DtlsState::Connected;
-                info!("dtls handshake completed; state=connected");
-                self.event_queue
-                    .lock()
-                    .await
-                    .push_back(InternalEvent::DtlsConnected(
-                        self.export_sctp_encryption_keys()?,
-                    ));
+                if !self.is_connected() {
+                    self.state = DtlsState::Connected;
+                    info!("dtls handshake completed; state=connected");
+                    self.events
+                        .push_back(DtlsEvent::Connected(self.export_sctp_encryption_keys()?));
+                }
             }
             _ => warn!(
                 "  -> Unknown handshake type {:?} from {}",
@@ -618,7 +726,7 @@ impl DtlsManager {
         Ok(())
     }
 
-    async fn send_message(&mut self, message: DtlsMessage, peer_addr: SocketAddr) -> Result<()> {
+    fn send_message(&mut self, message: DtlsMessage, peer_addr: SocketAddr) -> Result<()> {
         let encoded_message = match &message {
             DtlsMessage::Handshake(message) => {
                 let mut payload_writer = BufWriter::new();
@@ -653,38 +761,56 @@ impl DtlsManager {
             DtlsMessage::ApplicationData(message) => message.payload.clone(),
         };
 
-        // Create Record Header
+        let content_type = message.get_content_type();
+        if !matches!(content_type, ContentType::ApplicationData) {
+            self.last_flight.push(FlightRecord {
+                content_type,
+                epoch: self.epoch,
+                plaintext: encoded_message.clone(),
+            });
+        }
+        self.transmit_record(content_type, self.epoch, encoded_message, peer_addr)
+    }
+
+    /// Frames (and, for epoch > 0, encrypts) one record with the next
+    /// sequence number of its epoch and queues it for sending.
+    fn transmit_record(
+        &mut self,
+        content_type: ContentType,
+        epoch: u16,
+        plaintext: Vec<u8>,
+        peer_addr: SocketAddr,
+    ) -> Result<()> {
+        let sequence_number = self.sequence_numbers[epoch as usize];
         let mut record_header = RecordHeader::new(
-            message.get_content_type(),
+            content_type,
             DtlsVersion::V1_2,
-            self.epoch,
-            self.sequence_number,
-            encoded_message.len() as u16,
+            epoch,
+            sequence_number,
+            plaintext.len() as u16,
         );
 
-        let encoded_message = if self.epoch > 0
-            && let Some(gcm) = &self.gcm
-        {
-            let encrypted_message = gcm.encrypt(record_header.clone(), encoded_message)?;
-            record_header.length = encrypted_message.len() as u16;
-            encrypted_message
+        let payload = if epoch > 0 {
+            let gcm = self
+                .gcm
+                .as_ref()
+                .ok_or(anyhow!("no cipher state for epoch {epoch}"))?;
+            let encrypted = gcm.encrypt(record_header.clone(), plaintext)?;
+            record_header.length = encrypted.len() as u16;
+            encrypted
         } else {
-            encoded_message
+            plaintext
         };
 
         let mut writer = BufWriter::new();
         record_header.encode(&mut writer);
-        writer.write_bytes(&encoded_message);
+        writer.write_bytes(&payload);
+        self.writes.push_back(TransportMessage {
+            peer_addr,
+            data: writer.buf(),
+        });
 
-        self.event_queue
-            .lock()
-            .await
-            .push_back(OutboundDtlsPacket(TransportMessage {
-                peer_addr,
-                data: writer.buf(),
-            }));
-
-        self.sequence_number += 1;
+        self.sequence_numbers[epoch as usize] += 1;
         Ok(())
     }
 
@@ -781,6 +907,62 @@ impl DtlsManager {
                 .to_vec(),
         };
         Ok(encryption_keys)
+    }
+}
+
+impl Protocol for DtlsManager {
+    type Rin = TransportMessage;
+    type Rout = Vec<u8>;
+    type Win = Vec<u8>;
+    type Wout = TransportMessage;
+    type Event = DtlsEvent;
+
+    fn handle_read(&mut self, msg: TransportMessage, now: Instant) -> Result<()> {
+        self.handle_datagram(&msg.data, msg.peer_addr, now)
+    }
+
+    fn poll_read(&mut self) -> Option<Vec<u8>> {
+        self.reads.pop_front()
+    }
+
+    fn handle_write(&mut self, payload: Vec<u8>, _now: Instant) -> Result<()> {
+        self.send_application_data(payload)
+    }
+
+    fn poll_write(&mut self) -> Option<TransportMessage> {
+        self.writes.pop_front()
+    }
+
+    fn poll_event(&mut self) -> Option<DtlsEvent> {
+        self.events.pop_front()
+    }
+
+    fn handle_timeout(&mut self, now: Instant) -> Result<()> {
+        let Some(timer) = self.retransmit.as_mut() else {
+            return Ok(());
+        };
+        if now < timer.deadline {
+            return Ok(());
+        }
+        if timer.count >= MAX_FLIGHT_RETRANSMISSIONS {
+            warn!("dtls handshake timed out after {MAX_FLIGHT_RETRANSMISSIONS} retransmissions");
+            self.retransmit = None;
+            self.state = DtlsState::Failed;
+            self.events.push_back(DtlsEvent::Failed);
+            return Ok(());
+        }
+        timer.count += 1;
+        timer.interval = (timer.interval * 2).min(FLIGHT_RETRANSMIT_MAX);
+        timer.deadline = now + timer.interval;
+        debug!(
+            "dtls flight timer expired; retransmission #{}, next in {:?}",
+            timer.count, timer.interval
+        );
+        self.retransmit_last_flight()
+    }
+
+    fn poll_timeout(&self) -> Option<Instant> {
+        self.retransmit.as_ref().map(|t| t.deadline)
     }
 }
 

@@ -9,15 +9,11 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{net::TcpListener, sync::mpsc};
 use tower_http::cors::{Any, CorsLayer};
-use tracing::info;
+use tracing::{info, warn};
 
-use crate::{
-    ice::{IceAgent, Peer},
-    internal_event::{EventQueue, InternalEvent::SdpAnswer},
-    sdp::SdpMessage,
-};
+use crate::{rtc_peer_connection::Command, sdp::SdpMessage};
 
 pub struct SignalingServer {
     app: Router,
@@ -25,8 +21,10 @@ pub struct SignalingServer {
 }
 
 struct AppState {
-    ice_agent: Arc<Mutex<IceAgent>>,
-    internal_event_queue: Arc<Mutex<EventQueue>>,
+    /// The offer never changes after candidate gathering, so it is computed
+    /// once and served as-is.
+    offer: SdpMessage,
+    cmd_tx: mpsc::UnboundedSender<Command>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -35,16 +33,13 @@ struct SimpleResponse {
 }
 
 impl SignalingServer {
-    pub async fn new(
-        ice_agent: Arc<Mutex<IceAgent>>,
-        internal_event_queue: Arc<Mutex<EventQueue>>,
+    pub(crate) async fn new(
+        offer: SdpMessage,
+        cmd_tx: mpsc::UnboundedSender<Command>,
         addr: &str,
         allowed_origin: &str,
     ) -> Result<Self> {
-        let shared_state = Arc::new(AppState {
-            ice_agent,
-            internal_event_queue,
-        });
+        let shared_state = Arc::new(AppState { offer, cmd_tx });
 
         let cors = CorsLayer::new()
             .allow_origin(HeaderValue::from_str(allowed_origin)?)
@@ -69,8 +64,7 @@ impl SignalingServer {
 }
 
 async fn handle_get_offer(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let ice_agent = state.ice_agent.lock().await;
-    let sdp_offer = ice_agent.generate_sdp_offer();
+    let sdp_offer = state.offer.clone();
     info!(
         "GET / signaling: served offer; medias={}",
         sdp_offer.medias.len()
@@ -92,11 +86,15 @@ async fn handle_post_answer(
         answer.medias.len()
     );
 
-    state
-        .internal_event_queue
-        .lock()
-        .await
-        .push_back(SdpAnswer(answer));
+    if state.cmd_tx.send(Command::SdpAnswer(answer)).is_err() {
+        warn!("POST / signaling: peer connection is closed");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(SimpleResponse {
+                message: "peer connection is closed.".to_string(),
+            }),
+        );
+    }
 
     (
         StatusCode::OK,

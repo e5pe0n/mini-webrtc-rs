@@ -1,5 +1,6 @@
 pub mod buffer;
 pub mod error;
+pub mod protocol;
 
 use std::net::SocketAddr;
 
@@ -21,7 +22,18 @@ pub fn decode_hex(s: &str) -> Result<Vec<u8>> {
     }
 }
 
+/// A datagram together with the remote address it came from / goes to.
+#[derive(Debug, Clone)]
 pub struct TransportMessage {
     pub peer_addr: SocketAddr,
     pub data: Vec<u8>,
+}
+
+/// Returns the earlier of two optional deadlines.
+pub fn earliest(a: Option<std::time::Instant>, b: Option<std::time::Instant>) -> Option<std::time::Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, None) => a,
+        (None, b) => b,
+    }
 }

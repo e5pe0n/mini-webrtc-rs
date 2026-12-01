@@ -27,7 +27,7 @@ use axum::{Router, extract::State, response::Html, routing::get};
 use mini_webrtc_rs::{
     data_channel::{DataChannelEvent, DataChannelMessage},
     media_stream_track::MediaStreamTrackKind,
-    rtc_event::{RtcEvent, RtcTrackEvent},
+    rtc_event::{RtcEvent, RtcPeerConnectionState, RtcTrackEvent},
     rtc_peer_connection::{RtcConfig, RtcPeerConnection},
     srtp::header::PayloadType,
 };
@@ -102,6 +102,17 @@ fn media_rtp_packets_are_received_and_decrypted() {
 }
 
 #[test]
+fn connection_state_reaches_connected_without_failure() {
+    let Some(report) = report() else { return };
+    if !report.states.contains(&RtcPeerConnectionState::Connected) {
+        report.fail("connection state never became Connected");
+    }
+    if report.states.contains(&RtcPeerConnectionState::Failed) {
+        report.fail("connection state became Failed");
+    }
+}
+
+#[test]
 fn data_channel_receives_text_from_browser() {
     let Some(report) = report() else { return };
     report.expect_received(&Received::Text(BROWSER_TEXT.to_string()));
@@ -162,6 +173,7 @@ struct RtpSummary {
 struct E2eReport {
     setup_error: Option<String>,
     track: Option<TrackInfo>,
+    states: Vec<RtcPeerConnectionState>,
     rtp: Vec<RtpSummary>,
     received: Vec<Received>,
     outbound_errors: Vec<String>,
@@ -180,11 +192,12 @@ impl E2eReport {
             })
             .collect();
         format!(
-            "--- e2e session ({:.1}s) ---\nsetup error: {:?}\ntrack: {:?}\nrtp packets: {} (keyframes: {})\n\
+            "--- e2e session ({:.1}s) ---\nsetup error: {:?}\ntrack: {:?}\nconnection states: {:?}\nrtp packets: {} (keyframes: {})\n\
              data channel received: {received:?}\noutbound send errors: {:?}\n--- browser log ---\n{}",
             self.elapsed.as_secs_f64(),
             self.setup_error,
             self.track,
+            self.states,
             self.rtp.len(),
             self.rtp.iter().filter(|p| p.vp8_keyframe).count(),
             self.outbound_errors,
@@ -298,6 +311,7 @@ async fn drive_session(
                         }
                     });
                 }
+                Some(RtcEvent::ConnectionStateChange(state)) => report.states.push(state),
                 None => return Err(anyhow!("peer connection event stream closed")),
             },
             event = dc.recv() => match event {
@@ -353,6 +367,7 @@ fn is_complete(report: &E2eReport, rtp: &[RtpSummary]) -> bool {
         Received::Text(format!("echo-binary:{}", hex(&RUST_BINARY))),
     ];
     report.track.is_some()
+        && report.states.contains(&RtcPeerConnectionState::Connected)
         && rtp.len() >= MIN_RTP_PACKETS
         && rtp.iter().any(|p| p.vp8_keyframe)
         && expected.iter().all(|e| report.received.contains(e))

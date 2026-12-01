@@ -1,39 +1,50 @@
-use crate::common::TransportMessage;
-use crate::data_channel::DataChannel;
+//! Public entry point and the I/O driver.
+//!
+//! [`RtcPeerConnection::with_config`] gathers candidates, then spawns two
+//! tasks:
+//!
+//! - the **driver**, the only task that does network I/O. It owns the UDP
+//!   socket and the sans-IO [`RtcCore`], and `select!`s over three wake-up
+//!   sources: an inbound datagram, a [`Command`] from the application or the
+//!   signaling server, and the core's next timer deadline. After each wake-up
+//!   it flushes the datagrams the core wants sent and dispatches its outputs
+//!   to the application channels.
+//! - the **signaling server**, which serves the offer and forwards the answer
+//!   to the driver as a [`Command`].
+//!
+//! Nothing is shared behind a mutex: the application talks to the driver only
+//! through the command channel, and receives events through mpsc channels.
+
+use crate::data_channel::{DataChannel, DataChannelEvent};
 use crate::dtls::Fingerprint;
-use crate::dtls::manager::DtlsManager;
-use crate::ice::Peer;
-use crate::internal_event::InternalEvent;
-use crate::media_stream_track::{
-    MediaStreamTrack, MediaStreamTrackKind, MediaStreamTrackReadyState,
-};
+use crate::media_stream_track::{MediaStreamTrack, MediaStreamTrackReadyState};
+use crate::rtc_core::{Output, RtcCore};
 use crate::rtc_event::{RtcEvent, RtcTrackEvent};
-use crate::rtc_sctp::RtcSctpTransport;
-use crate::sctp::manager::SctpManager;
-use crate::sdp::MediaType;
-use crate::srtp::SrtpManager;
+use crate::sctp::manager::SctpWrite;
+use crate::sdp::SdpMessage;
 use crate::srtp::packet::RtpPacket;
 use crate::{
     ice::{IceAgent, IceCandidate},
     signaling_server::SignalingServer,
     stun::StunClient,
-    udp_server::UdpServer,
 };
 use anyhow::{Context, Result, anyhow};
 use local_ip_address::local_ip;
 use rcgen::generate_simple_self_signed;
-use std::collections::VecDeque;
+use std::future::pending;
 use std::net::ToSocketAddrs;
-use std::sync::Arc;
+use std::time::Instant;
+use tokio::net::UdpSocket;
 use tokio::select;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 const DEFAULT_UDP_SERVER_PORT: u16 = 4433;
 const DEFAULT_SIGNALING_ADDR: &str = "127.0.0.1:3001";
 const DEFAULT_SIGNALING_ALLOWED_ORIGIN: &str = "http://localhost:5173";
 const DEFAULT_STUN_SERVER_ADDRESS: &str = "stun.l.google.com:19302";
+const MAX_DATAGRAM_SIZE: usize = 65_535;
 
 /// Network settings of an [`RtcPeerConnection`]. The defaults match the
 /// browser-app setup (UDP 4433, signaling on 127.0.0.1:3001, CORS origin
@@ -62,16 +73,21 @@ impl Default for RtcConfig {
     }
 }
 
-pub struct PeerConnection {
-    pub sctp: Option<RtcSctpTransport>,
+/// Requests to the driver task.
+pub(crate) enum Command {
+    SdpAnswer(SdpMessage),
+    RegisterDataChannel(mpsc::UnboundedSender<DataChannelEvent>),
+    SendData {
+        write: SctpWrite,
+        reply: oneshot::Sender<Result<()>>,
+    },
 }
 
 pub struct RtcPeerConnection {
-    sctp_manager: Arc<Mutex<SctpManager>>,
+    cmd_tx: mpsc::UnboundedSender<Command>,
     rtc_event_rx: mpsc::UnboundedReceiver<RtcEvent>,
-    event_loop_handle: JoinHandle<Result<()>>,
+    driver_handle: JoinHandle<()>,
     signaling_server_handle: JoinHandle<Result<()>>,
-    pc: Arc<Mutex<PeerConnection>>,
 }
 
 impl RtcPeerConnection {
@@ -87,7 +103,7 @@ impl RtcPeerConnection {
         let certified_key = generate_simple_self_signed(vec!["localhost".to_string()])?;
         let fingerprint = Fingerprint::new(certified_key.cert.der());
 
-        let local_ip = local_ip().unwrap();
+        let local_ip = local_ip().context("detect local ip")?;
         info!("local_ip={local_ip:?}");
 
         let udp_port = u64::from(config.udp_port);
@@ -120,143 +136,44 @@ impl RtcPeerConnection {
             }
         }
 
-        let ice_agent = Arc::new(Mutex::new(IceAgent::new(
-            ice_candidates,
-            fingerprint.clone(),
-        )));
+        let ice_agent = IceAgent::new(ice_candidates, fingerprint.clone());
+        let core = RtcCore::new(ice_agent, certified_key, fingerprint);
+        let offer = core.sdp_offer();
 
-        let internal_event_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let udp_addr = format!("0.0.0.0:{}", config.udp_port);
+        let socket = UdpSocket::bind(&udp_addr)
+            .await
+            .with_context(|| format!("bind udp socket {udp_addr}"))?;
+        info!("udp socket listening on {udp_addr}");
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Command>();
         let (rtc_event_tx, rtc_event_rx) = mpsc::unbounded_channel::<RtcEvent>();
 
-        let pc = PeerConnection { sctp: None };
-        let pc = Arc::new(Mutex::new(pc));
-
-        let mut dtls_manager =
-            DtlsManager::new(certified_key, fingerprint, internal_event_queue.clone());
-        let mut srtp_manager = SrtpManager::new(internal_event_queue.clone());
-        let sctp_manager = SctpManager::new(internal_event_queue.clone(), pc.clone());
-        let sctp_manager = Arc::new(Mutex::new(sctp_manager));
-        let sctp_manager_clone = sctp_manager.clone();
-
-        let mut udp_server = UdpServer::new(
-            &format!("0.0.0.0:{}", config.udp_port),
-            ice_agent.clone(),
-            internal_event_queue.clone(),
-        )
-        .await
-        .context("init udp server")?;
-
-        let internal_event_queue_clone = internal_event_queue.clone();
-
-        let event_loop_handle = tokio::spawn(async move {
-            let sctp_manager = sctp_manager_clone;
-            loop {
-                let next_event = internal_event_queue_clone.lock().await.pop_front();
-                if let Some(event) = next_event {
-                    match event {
-                        InternalEvent::SdpAnswer(answer) => {
-                            let remote_peers = answer
-                                .medias
-                                .iter()
-                                .map(|media| Peer {
-                                    ufrag: media.ufrag.clone(),
-                                    pwd: media.pwd.clone(),
-                                    fingerprint: media.fingerprint_hash.clone(),
-                                })
-                                .collect::<Vec<_>>();
-                            udp_server.set_remote_peers(remote_peers).await;
-
-                            for media in answer.medias {
-                                match media.media_type {
-                                    MediaType::Video => {
-                                        let (inbound_rtp_tx, inbound_rtp_rx) =
-                                            mpsc::unbounded_channel::<RtpPacket>();
-
-                                        srtp_manager.set_media_track_transport(inbound_rtp_tx);
-                                        let media_stream_tack = MediaStreamTrack {
-                                            id: media.track_id.clone(),
-                                            kind: MediaStreamTrackKind::try_from(media.media_type)?,
-                                            label: media.track_id,
-                                            ready_state: MediaStreamTrackReadyState::Live,
-                                            inbound_rtp_rx,
-                                        };
-
-                                        if let Err(err) =
-                                            rtc_event_tx.send(RtcEvent::RtcTrack(RtcTrackEvent {
-                                                track: media_stream_tack,
-                                            }))
-                                        {
-                                            warn!("failed to emit rtc track event: {err}");
-                                        }
-                                    }
-                                    _ => {
-                                        debug!("ignore media type: {:?}", media.media_type);
-                                    }
-                                }
-                            }
-                        }
-                        InternalEvent::InboundDtlsPacket(TransportMessage { peer_addr, data }) => {
-                            let _ = dtls_manager
-                                .handle_inbound_packet(&data, peer_addr)
-                                .await
-                                .inspect_err(|err| warn!("{err:?}"));
-                        }
-                        InternalEvent::DtlsConnected(encryption_keys) => {
-                            srtp_manager.set_encryption_keys(encryption_keys);
-                        }
-                        InternalEvent::InboundRtpPacket(TransportMessage { peer_addr, data }) => {
-                            let _ = srtp_manager
-                                .handle_inbound_packet(&data, peer_addr)
-                                .inspect_err(|err| warn!("{err:?}"));
-                        }
-                        InternalEvent::InboundSctpPacket(TransportMessage { peer_addr, data }) => {
-                            let _ = sctp_manager
-                                .lock()
-                                .await
-                                .handle_inbound_packet(&data, peer_addr)
-                                .await
-                                .inspect_err(|err| warn!("{err:?}"));
-                        }
-                        InternalEvent::OutboundSctpPacket(TransportMessage {
-                            peer_addr: _,
-                            data,
-                        }) => {
-                            let _ = dtls_manager
-                                .send_application_data(&data)
-                                .await
-                                .inspect_err(|err| warn!("{err:?}"));
-                        }
-                        InternalEvent::OutboundDtlsPacket(TransportMessage { peer_addr, data }) => {
-                            let _ = udp_server
-                                .send(&data, peer_addr)
-                                .await
-                                .inspect_err(|err| warn!("{err:?}"));
-                        }
-                    }
-                } else {
-                    select! {
-                        _ = udp_server.recv() => {}
-                    }
-                }
-            }
-        });
-
         let signaling_server = SignalingServer::new(
-            ice_agent,
-            internal_event_queue,
+            offer,
+            cmd_tx.clone(),
             &config.signaling_addr,
             &config.signaling_allowed_origin,
         )
         .await
         .context("init signaling server")?;
+
+        let driver = Driver {
+            core,
+            socket,
+            cmd_rx,
+            rtc_event_tx,
+            data_channel_tx: None,
+            rtp_tx: None,
+        };
+        let driver_handle = tokio::spawn(driver.run());
         let signaling_server_handle = tokio::spawn(async move { signaling_server.run().await });
 
         Ok(Self {
-            event_loop_handle,
-            signaling_server_handle,
-            sctp_manager,
+            cmd_tx,
             rtc_event_rx,
-            pc,
+            driver_handle,
+            signaling_server_handle,
         })
     }
 
@@ -265,12 +182,118 @@ impl RtcPeerConnection {
     }
 
     pub fn close(self) {
-        self.event_loop_handle.abort();
+        self.driver_handle.abort();
         self.signaling_server_handle.abort();
-        drop(self);
     }
 
+    /// Returns the handle for the data channel the browser opens. Incoming
+    /// messages on any stream are delivered to the most recently created
+    /// channel; outgoing messages use stream 0.
     pub async fn create_data_channel(&self) -> Result<DataChannel> {
-        Ok(DataChannel::new(0, self.sctp_manager.clone()).await)
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        self.cmd_tx
+            .send(Command::RegisterDataChannel(inbound_tx))
+            .map_err(|_| anyhow!("peer connection is closed"))?;
+        Ok(DataChannel::new(0, inbound_rx, self.cmd_tx.clone()))
+    }
+}
+
+struct Driver {
+    core: RtcCore,
+    socket: UdpSocket,
+    cmd_rx: mpsc::UnboundedReceiver<Command>,
+    rtc_event_tx: mpsc::UnboundedSender<RtcEvent>,
+    data_channel_tx: Option<mpsc::UnboundedSender<DataChannelEvent>>,
+    rtp_tx: Option<mpsc::UnboundedSender<RtpPacket>>,
+}
+
+impl Driver {
+    async fn run(mut self) {
+        let mut buf = vec![0u8; MAX_DATAGRAM_SIZE];
+        loop {
+            let deadline = self.core.poll_timeout();
+            let timer = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                    None => pending().await,
+                }
+            };
+
+            select! {
+                received = self.socket.recv_from(&mut buf) => match received {
+                    Ok((len, peer_addr)) => {
+                        self.core.handle_datagram(peer_addr, &buf[..len], Instant::now());
+                    }
+                    // e.g. ICMP port unreachable surfacing as ECONNRESET.
+                    Err(err) => warn!("udp recv failed: {err}"),
+                },
+                command = self.cmd_rx.recv() => match command {
+                    Some(command) => self.handle_command(command),
+                    // Every sender is gone: nobody can talk to us any more.
+                    None => break,
+                },
+                _ = timer => self.core.handle_timeout(Instant::now()),
+            }
+
+            self.flush().await;
+        }
+    }
+
+    fn handle_command(&mut self, command: Command) {
+        match command {
+            Command::SdpAnswer(answer) => self.core.handle_sdp_answer(answer),
+            Command::RegisterDataChannel(tx) => self.data_channel_tx = Some(tx),
+            Command::SendData { write, reply } => {
+                let result = self.core.send_data(write, Instant::now());
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    async fn flush(&mut self) {
+        while let Some(msg) = self.core.poll_transmit() {
+            if let Err(err) = self.socket.send_to(&msg.data, msg.peer_addr).await {
+                warn!("udp send to {} failed: {err}", msg.peer_addr);
+            }
+        }
+        while let Some(output) = self.core.poll_output() {
+            self.dispatch(output);
+        }
+    }
+
+    fn dispatch(&mut self, output: Output) {
+        match output {
+            Output::Track { id, kind, label } => {
+                let (rtp_tx, inbound_rtp_rx) = mpsc::unbounded_channel();
+                self.rtp_tx = Some(rtp_tx);
+                let track = MediaStreamTrack {
+                    id,
+                    kind,
+                    label,
+                    ready_state: MediaStreamTrackReadyState::Live,
+                    inbound_rtp_rx,
+                };
+                self.emit(RtcEvent::RtcTrack(RtcTrackEvent { track }));
+            }
+            Output::Rtp(packet) => {
+                if let Some(tx) = &self.rtp_tx {
+                    // The application may have dropped the track; that is fine.
+                    let _ = tx.send(packet);
+                }
+            }
+            Output::DataChannel(event) => match &self.data_channel_tx {
+                Some(tx) => {
+                    let _ = tx.send(event);
+                }
+                None => warn!("no data channel registered; dropped {event:?}"),
+            },
+            Output::ConnectionState(state) => self.emit(RtcEvent::ConnectionStateChange(state)),
+        }
+    }
+
+    fn emit(&self, event: RtcEvent) {
+        if self.rtc_event_tx.send(event).is_err() {
+            warn!("rtc event dropped; RtcPeerConnection is gone");
+        }
     }
 }

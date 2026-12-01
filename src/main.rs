@@ -25,6 +25,9 @@ async fn main() -> Result<()> {
                     Some(RtcEvent::RtcTrack(RtcTrackEvent { track })) => {
                         tokio::spawn(pipe_media_to_gstreamer(track));
                     }
+                    Some(RtcEvent::ConnectionStateChange(state)) => {
+                        info!("connection state: {state:?}");
+                    }
                     None => break,
                 }
             }

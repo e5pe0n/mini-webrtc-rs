@@ -231,7 +231,12 @@ pub enum AttributeType {
     ErrorCode = 0x0009,
     UnknownAttributes = 0x000a,
     XorMappedAddress = 0x0020,
+    // RFC 8445 §16.1
+    Priority = 0x0024,
+    UseCandidate = 0x0025,
     Fingerprint = 0x8028,
+    IceControlled = 0x8029,
+    IceControlling = 0x802A,
 }
 
 pub struct Attribute {
@@ -451,7 +456,7 @@ impl StunClient {
     }
 }
 
-fn generate_transaction_id() -> Vec<u8> {
+pub fn generate_transaction_id() -> Vec<u8> {
     let mut rng = rand::rng();
     let mut transaction_id = [0u8; 12];
     rng.fill_bytes(&mut transaction_id);

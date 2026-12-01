@@ -53,15 +53,55 @@ pub enum Chunk {
     Init(InitChunk),
     CookieEcho(CookieEchoChunk),
     Sack(SackChunk),
-    NotImplemented,
+    /// HEARTBEAT; carries the raw chunk value (the Heartbeat Info parameter),
+    /// which is echoed back verbatim in a HEARTBEAT ACK.
+    Heartbeat(Vec<u8>),
+    Abort,
+    /// Any other chunk type; carries the raw type byte.
+    NotImplemented(u8),
 }
 
 impl Chunk {
+    /// Decodes one chunk and always leaves `reader` at the start of the next
+    /// one (the chunk length rounded up to 4 bytes), even for unknown chunk
+    /// types, chunks with trailing parameters (INIT) or padded values (DATA).
     pub fn decode(reader: &mut BufReader) -> Result<Self, MiniWebrtcRsError> {
-        let header = ChunkHeader::decode(reader)?;
+        let start = reader.pos;
+        if reader.rest_len() < CHUNK_HEADER_LENGTH_IN_BYTES {
+            return Err(MiniWebrtcRsError::BufferOutOfIndexError {
+                pos: start,
+                len: reader.buf.len(),
+            });
+        }
+        let raw_type = reader.buf[start];
+        let chunk_length = u16::from_be_bytes([reader.buf[start + 2], reader.buf[start + 3]]);
+        if (chunk_length as usize) < CHUNK_HEADER_LENGTH_IN_BYTES
+            || start + chunk_length as usize > reader.buf.len()
+        {
+            return Err(MiniWebrtcRsError::BufferOutOfIndexError {
+                pos: start,
+                len: reader.buf.len(),
+            });
+        }
+        let value_end = start + chunk_length as usize;
+        let next_chunk = (start + ((chunk_length as usize + 3) & !3)).min(reader.buf.len());
 
-        match header.chunk_type {
+        let chunk = Self::decode_known(reader, raw_type, value_end);
+        reader.pos = next_chunk;
+        chunk
+    }
+
+    fn decode_known(
+        reader: &mut BufReader,
+        raw_type: u8,
+        value_end: usize,
+    ) -> Result<Self, MiniWebrtcRsError> {
+        let Ok(chunk_type) = ChunkType::try_from(raw_type) else {
+            return Ok(Chunk::NotImplemented(raw_type));
+        };
+        match chunk_type {
             ChunkType::Data => {
+                let header = ChunkHeader::decode(reader)?;
                 let value = DataChunkValue::decode(
                     reader,
                     header.chunk_length - CHUNK_HEADER_LENGTH_IN_BYTES as u16,
@@ -69,23 +109,43 @@ impl Chunk {
                 Ok(Chunk::Data(DataChunk::new(Some(header), value)))
             }
             ChunkType::Init => {
+                let header = ChunkHeader::decode(reader)?;
                 let value = InitChunkValue::decode(reader)?;
                 Ok(Chunk::Init(InitChunk { header, value }))
             }
             ChunkType::CookieEcho => {
+                let header = ChunkHeader::decode(reader)?;
                 let cookie_length = header.chunk_length - CHUNK_HEADER_LENGTH_IN_BYTES as u16;
                 let value = CookieEchoChunkValue::decode(reader, cookie_length)?;
                 Ok(Chunk::CookieEcho(CookieEchoChunk { header, value }))
             }
             ChunkType::Sack => {
+                let header = ChunkHeader::decode(reader)?;
                 let value = SackChunkValue::decode(reader)?;
                 Ok(Chunk::Sack(SackChunk::new(Some(header), value)))
             }
-            _ => Err(MiniWebrtcRsError::NotImplementedError {
-                message: format!("{:?}", header.chunk_type),
-            }),
+            ChunkType::Heartbeat => {
+                let value_start = reader.pos + CHUNK_HEADER_LENGTH_IN_BYTES;
+                Ok(Chunk::Heartbeat(reader.buf[value_start..value_end].to_vec()))
+            }
+            ChunkType::Abort => Ok(Chunk::Abort),
+            other => Ok(Chunk::NotImplemented(other.into())),
         }
     }
+}
+
+/// Encodes a HEARTBEAT ACK echoing the Heartbeat Info of a received HEARTBEAT.
+pub fn encode_heartbeat_ack(heartbeat_value: &[u8]) -> Vec<u8> {
+    let chunk_length = (CHUNK_HEADER_LENGTH_IN_BYTES + heartbeat_value.len()) as u16;
+    let header = ChunkHeader::new(ChunkType::HeartbeatAck, 0, chunk_length);
+    let mut writer = BufWriter::new();
+    writer.write_bytes(&header.raw);
+    writer.write_bytes(heartbeat_value);
+    let padding = (4 - (chunk_length as usize % 4)) % 4;
+    for _ in 0..padding {
+        writer.write_u8(0);
+    }
+    writer.buf()
 }
 
 pub const CHUNK_HEADER_LENGTH_IN_BYTES: usize = 4;
